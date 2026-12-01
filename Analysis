@@ -1,0 +1,183 @@
+import requests
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+REST_COUNTRIES_API_KEY = os.getenv("REST_COUNTRIES_API_KEY")
+
+
+URL = (
+    "https://restcountries.com/v3.1/all?"
+    "fields=name,capital,population,area,region,cca3"
+)
+
+
+def download_dataset():
+    if not REST_COUNTRIES_API_KEY:
+        raise ValueError(
+            "Не найден REST_COUNTRIES_API_KEY в файле .env"
+        )
+
+    url = "https://api.restcountries.com/countries/v5"
+
+    headers = {
+        "Authorization": f"Bearer {REST_COUNTRIES_API_KEY}"
+    }
+
+    params = {
+        "limit": 100,
+        "response_fields": (
+            "names.common,"
+            "capitals,"
+            "population,"
+            "area.kilometers,"
+            "region,"
+            "codes.alpha_3"
+        )
+    }
+
+    rows = []
+    offset = 0
+
+    while True:
+        params["offset"] = offset
+
+        response = requests.get(
+            url,
+            headers=headers,
+            params=params,
+            timeout=30
+        )
+
+        response.raise_for_status()
+        result = response.json()
+
+        if result.get("errors"):
+            raise ValueError(
+                f"Ошибка API: {result['errors']}"
+            )
+
+        data = result.get("data", {})
+        countries = data.get("objects", [])
+        meta = data.get("meta", {})
+
+        if not countries:
+            break
+
+        for country in countries:
+            name_data = country.get("names") or {}
+            country_name = name_data.get("common", "")
+
+            capitals = country.get("capitals") or []
+            capital = ", ".join(
+                item.get("name", "")
+                for item in capitals
+                if isinstance(item, dict)
+            )
+
+            area_data = country.get("area") or {}
+            area = area_data.get("kilometers", 0)
+
+            codes = country.get("codes") or {}
+
+            rows.append({
+                "country": country_name,
+                "capital": capital,
+                "population": country.get("population") or 0,
+                "area_km2": area or 0,
+                "region": country.get("region") or "",
+                "code": codes.get("alpha_3", "")
+            })
+
+        print(f"Загружено стран: {len(rows)}")
+
+        if not meta.get("more", False):
+            break
+
+        offset += len(countries)
+
+    if not rows:
+        raise ValueError("Список стран пуст")
+
+    print(f"Всего загружено стран: {len(rows)}")
+
+    return pd.DataFrame(rows)
+
+def prepare_data(data: pd.DataFrame) -> pd.DataFrame:
+    data = data.copy()
+    data = data.drop_duplicates(subset=["code"])
+    data["population"] = pd.to_numeric(data["population"], errors="coerce")
+    data["area_km2"] = pd.to_numeric(data["area_km2"], errors="coerce")
+    data = data.dropna(subset=["population", "area_km2", "region"])
+    data = data[(data["population"] > 0) & (data["area_km2"] > 0)]
+    data["population_mln"] = data["population"] / 1_000_000
+    data["area_thousand_km2"] = data["area_km2"] / 1_000
+    return data
+
+
+def analyze(data: pd.DataFrame):
+    print("\nПервые пять строк:")
+    print(data.head())
+    print("\nОбщая информация:")
+    print(data.info())
+    print("\nОписательная статистика:")
+    print(data[["population", "area_km2"]].describe())
+
+    region_counts = data["region"].value_counts()
+    plt.figure(figsize=(9, 5))
+    region_counts.plot(kind="bar")
+    plt.title("Количество стран по регионам")
+    plt.xlabel("Регион")
+    plt.ylabel("Количество стран")
+    plt.xticks(rotation=30)
+    plt.tight_layout()
+    plt.savefig("data/countries_by_region.png", dpi=150)
+    plt.close()
+
+    plt.figure(figsize=(9, 5))
+    plt.hist(data["population_mln"], bins=20)
+    plt.title("Распределение населения стран")
+    plt.xlabel("Население, млн человек")
+    plt.ylabel("Количество стран")
+    plt.tight_layout()
+    plt.savefig("data/population_histogram.png", dpi=150)
+    plt.close()
+
+    # График 3: площадь и население.
+    plt.figure(figsize=(9, 5))
+    plt.scatter(data["area_thousand_km2"], data["population_mln"], alpha=0.7)
+    plt.title("Связь площади и населения стран")
+    plt.xlabel("Площадь, тыс. км²")
+    plt.ylabel("Население, млн человек")
+    plt.tight_layout()
+    plt.savefig("data/area_population_scatter.png", dpi=150)
+    plt.close()
+
+    log_data = data[["population", "area_km2"]].apply(lambda column: __import__("numpy").log10(column))
+    correlation = log_data["population"].corr(log_data["area_km2"])
+
+    print("\nПроверка статистической гипотезы:")
+    print("H0: линейная корреляция между логарифмами площади и населения отсутствует.")
+    print("H1: между логарифмами площади и населения существует положительная корреляция.")
+    print(f"Коэффициент корреляции Пирсона: {correlation:.3f}")
+
+    if correlation > 0.3:
+        print("По выбранному критерию наблюдается положительная связь (r > 0.3).")
+    elif correlation < -0.3:
+        print("По выбранному критерию наблюдается отрицательная связь (r < -0.3).")
+    else:
+        print("Сильная линейная связь по выбранному критерию не выявлена.")
+
+    return correlation
+
+
+if __name__ == "__main__":
+    frame = prepare_data(download_dataset())
+    frame.to_csv("data/countries_dataset.csv", index=False, encoding="utf-8-sig")
+    print(f"Подготовлено записей: {len(frame)}")
+    analyze(frame)
+    print("\nГрафики и CSV сохранены в папке data.")
